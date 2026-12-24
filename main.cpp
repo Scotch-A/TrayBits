@@ -1,4 +1,6 @@
-// TrayTools v2 - architettura a "Item" estensibile
+// TrayTools v3 - architettura a "Item" estensibile
+// Novita': piani energetici, resta sveglio, sblocco emergenza Ctrl+Alt+K,
+//          istanza singola, dropdown sincronizzabili con lo stato reale.
 #ifndef UNICODE
 #define UNICODE
 #endif
@@ -8,13 +10,15 @@
 #include <windows.h>
 #include <shellapi.h>
 #include <dwmapi.h>
+#include <powrprof.h>
 
 #include <functional>
 #include <memory>
 #include <string>
 #include <vector>
 
-#define WM_TRAY (WM_USER + 1)
+#define WM_TRAY     (WM_USER + 1)
+#define WM_UNLOCKKB (WM_APP + 1)
 
 // ============================================================
 //  UTILITY: DPI, tema, helper di disegno
@@ -118,7 +122,18 @@ class DropdownItem : public Item {
 public:
     DropdownItem(std::wstring label, std::vector<std::wstring> options, int selected,
                  std::function<void(int)> cb)
-        : label_(std::move(label)), opts_(std::move(options)), sel_(selected), cb_(std::move(cb)) {}
+        : label_(std::move(label)), opts_(std::move(options)), sel_(selected), cb_(std::move(cb)) {
+        if (!opts_.empty() && (sel_ < 0 || sel_ >= (int)opts_.size())) sel_ = 0;
+    }
+
+    // Opzionale: indice "vero" corrente, riletto ogni secondo (sync con la realta')
+    void Sync(std::function<int()> fn) { sync_ = std::move(fn); }
+    void Tick() override {
+        if (sync_) {
+            int i = sync_();
+            if (i >= 0 && i < (int)opts_.size()) sel_ = i;
+        }
+    }
 
     int Height() const override { return 52 + (open_ ? (int)opts_.size() * 32 + 4 : 0); }
 
@@ -177,6 +192,7 @@ private:
     int sel_;
     bool open_ = false;
     std::function<void(int)> cb_;
+    std::function<int()> sync_;
 };
 
 // ---------- CASELLA INFO (si aggiorna ogni secondo) ----------
@@ -456,15 +472,20 @@ private:
     NOTIFYICONDATAW nid_{};
 };
 
+// La finestra principale: dichiarata qui perche' le feature le inviano messaggi
+static HWND g_main = nullptr;
+
 // ============================================================
 //  FEATURE: logica delle funzioni (una classe per feature)
 // ============================================================
 class KeyboardLock {
 public:
     static void Set(bool on) {
-        if (on && !hook_)
+        if (on && !hook_) {
+            ctrl_ = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+            alt_  = (GetAsyncKeyState(VK_MENU)    & 0x8000) != 0;
             hook_ = SetWindowsHookExW(WH_KEYBOARD_LL, Proc, GetModuleHandleW(nullptr), 0);
-        else if (!on && hook_) {
+        } else if (!on && hook_) {
             UnhookWindowsHookEx(hook_);
             hook_ = nullptr;
         }
@@ -473,36 +494,112 @@ public:
 
 private:
     static LRESULT CALLBACK Proc(int code, WPARAM wp, LPARAM lp) {
-        if (code == HC_ACTION) return 1;   // blocca tutti i tasti
+        if (code == HC_ACTION) {
+            const KBDLLHOOKSTRUCT* k = (const KBDLLHOOKSTRUCT*)lp;
+            bool down = !(k->flags & LLKHF_UP);
+
+            // tracciamo i modificatori da soli (i tasti bloccati non aggiornano GetAsyncKeyState)
+            if (k->vkCode == VK_LCONTROL || k->vkCode == VK_RCONTROL || k->vkCode == VK_CONTROL) ctrl_ = down;
+            if (k->vkCode == VK_LMENU    || k->vkCode == VK_RMENU    || k->vkCode == VK_MENU)    alt_  = down;
+
+            // SBLOCCO DI EMERGENZA: Ctrl+Alt+K funziona sempre, anche a pannello chiuso
+            if (down && k->vkCode == 'K' && ctrl_ && alt_) {
+                PostMessageW(g_main, WM_UNLOCKKB, 0, 0);   // lo sblocco vero avviene nel message loop
+                return 1;
+            }
+            return 1;   // blocca tutti gli altri tasti
+        }
         return CallNextHookEx(nullptr, code, wp, lp);
     }
     static inline HHOOK hook_ = nullptr;
+    static inline bool ctrl_ = false;
+    static inline bool alt_ = false;
+};
+
+// ---------- PIANI ENERGETICI ----------
+class PowerPlans {
+public:
+    static void Init() {
+        plans_.clear();
+        for (DWORD i = 0; ; ++i) {
+            GUID g;
+            DWORD sz = sizeof(g);
+            if (PowerEnumerate(nullptr, nullptr, nullptr, ACCESS_SCHEME, i,
+                               (UCHAR*)&g, &sz) != ERROR_SUCCESS)
+                break;
+
+            wchar_t buf[256];
+            DWORD bytes = sizeof(buf);
+            std::wstring name;
+            if (PowerReadFriendlyName(nullptr, &g, nullptr, nullptr,
+                          (UCHAR*)buf, &bytes) == ERROR_SUCCESS) {
+                name.assign(buf, bytes / sizeof(wchar_t));
+                while (!name.empty() && name.back() == L'\0') name.pop_back();
+            }
+            if (name.empty()) name = L"Piano " + std::to_wstring(i + 1);
+            plans_.push_back({g, name});
+        }
+    }
+
+    static std::vector<std::wstring> Names() {
+        std::vector<std::wstring> v;
+        for (const auto& p : plans_) v.push_back(p.name);
+        return v;
+    }
+
+    static int ActiveIndex() {
+        GUID* active = nullptr;
+        int idx = 0;
+        if (PowerGetActiveScheme(nullptr, &active) == ERROR_SUCCESS && active) {
+            for (size_t i = 0; i < plans_.size(); ++i)
+                if (IsEqualGUID(plans_[i].guid, *active)) { idx = (int)i; break; }
+            LocalFree(active);   // il sistema alloca il GUID, va liberato
+        }
+        return idx;
+    }
+
+    static void Set(int i) {
+        if (i >= 0 && i < (int)plans_.size())
+            PowerSetActiveScheme(nullptr, &plans_[i].guid);
+    }
+
+private:
+    struct Plan { GUID guid; std::wstring name; };
+    static inline std::vector<Plan> plans_;
+};
+
+// ---------- RESTA SVEGLIO (anti-sonno) ----------
+class KeepAwake {
+public:
+    static void Set(bool on) {
+        SetThreadExecutionState(ES_CONTINUOUS |
+            (on ? (ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED) : 0));
+    }
 };
 
 // ============================================================
 //  APP
 // ============================================================
-static HWND   g_main = nullptr;
-static UINT   g_wmTaskbar = 0;
-static Tray   g_tray;
-static Flyout g_flyout;
+static UINT        g_wmTaskbar = 0;
+static Tray        g_tray;
+static Flyout      g_flyout;
+static ToggleItem* g_kbToggle = nullptr;
 
 // >>> QUI AGGIUNGI LE NUOVE FEATURE <<<
 static void RegisterFeatures() {
-    g_flyout.Add<ToggleItem>(L"Blocca tastiera", L"Disattiva tutti i tasti finché non lo riattivi",
+    g_kbToggle = g_flyout.Add<ToggleItem>(L"Blocca tastiera", L"Disattiva tutti i tasti (sblocco: Ctrl+Alt+K)",
         [](bool on) {
             KeyboardLock::Set(on);
             g_tray.SetTip(on ? L"Tastiera: BLOCCATA" : L"Tastiera: attiva");
         });
 
-    // Esempi (decommenta per provare):
-    // g_flyout.Add<DropdownItem>(L"Profilo", std::vector<std::wstring>{L"Normale", L"Gaming", L"Lavoro"}, 0,
-    //     [](int i) { /* azione */ });
-    // g_flyout.Add<InfoItem>(L"Ora", [] {
-    //     SYSTEMTIME t; GetLocalTime(&t);
-    //     wchar_t b[32]; swprintf(b, 32, L"%02d:%02d:%02d", t.wHour, t.wMinute, t.wSecond);
-    //     return std::wstring(b);
-    // });
+    g_flyout.Add<ToggleItem>(L"Resta sveglio", L"Impedisce standby e spegnimento dello schermo",
+        [](bool on) { KeepAwake::Set(on); });
+
+    PowerPlans::Init();
+    auto* power = g_flyout.Add<DropdownItem>(L"Piano energetico", PowerPlans::Names(),
+        PowerPlans::ActiveIndex(), [](int i) { PowerPlans::Set(i); });
+    power->Sync([] { return PowerPlans::ActiveIndex(); });
 
     g_flyout.Add<ButtonItem>(L"Esci", [] { PostMessageW(g_main, WM_CLOSE, 0, 0); });
 }
@@ -513,11 +610,15 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_TRAY:
         if (l == WM_LBUTTONUP || l == WM_RBUTTONUP) g_flyout.Toggle();
         return 0;
+    case WM_UNLOCKKB:
+        if (g_kbToggle) g_kbToggle->Set(false);   // aggiorna switch, hook e tooltip
+        return 0;
     case WM_CLOSE:
         DestroyWindow(h);
         return 0;
     case WM_DESTROY:
         KeyboardLock::Set(false);
+        KeepAwake::Set(false);
         g_tray.Remove();
         PostQuitMessage(0);
         return 0;
@@ -526,6 +627,10 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 }
 
 int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
+    // Istanza singola: se e' gia' in esecuzione, esci subito
+    HANDLE mutex = CreateMutexW(nullptr, TRUE, L"TrayTools_SingleInstance");
+    if (GetLastError() == ERROR_ALREADY_EXISTS) { CloseHandle(mutex); return 0; }
+
     SetProcessDPIAware();
     g_wmTaskbar = RegisterWindowMessageW(L"TaskbarCreated");
 
@@ -545,5 +650,6 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
+    CloseHandle(mutex);
     return 0;
 }
