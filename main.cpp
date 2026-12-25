@@ -1,6 +1,4 @@
-// TrayTools v3 - architettura a "Item" estensibile
-// Novita': piani energetici, resta sveglio, sblocco emergenza Ctrl+Alt+K,
-//          istanza singola, dropdown sincronizzabili con lo stato reale.
+// TrayTools v5 - acrylic DINAMICO reale: sfocatura viva di cio' che passa sotto.
 #ifndef UNICODE
 #define UNICODE
 #endif
@@ -11,71 +9,111 @@
 #include <shellapi.h>
 #include <dwmapi.h>
 #include <powrprof.h>
+#include <gdiplus.h>
 
 #include <functional>
 #include <memory>
 #include <string>
 #include <vector>
 
+using namespace Gdiplus;
+
 #define WM_TRAY     (WM_USER + 1)
 #define WM_UNLOCKKB (WM_APP + 1)
 
 // ============================================================
-//  UTILITY: DPI, tema, helper di disegno
+//  UTILITY: DPI, tema di sistema, helper di disegno (GDI+)
 // ============================================================
 static int g_dpi = 96;
 static int S(int v) { return MulDiv(v, g_dpi, 96); }
 
+static bool LightTheme() {
+    DWORD v = 0, sz = sizeof(v);
+    RegGetValueW(HKEY_CURRENT_USER,
+        L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+        L"AppsUseLightTheme", RRF_RT_DWORD, nullptr, &v, &sz);
+    return v != 0;
+}
+
+static Color SystemAccent() {
+    DWORD v = 0, sz = sizeof(v);
+    if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\DWM",
+                     L"AccentColor", RRF_RT_DWORD, nullptr, &v, &sz) == ERROR_SUCCESS)
+        return Color(255, (BYTE)(v & 0xFF), (BYTE)((v >> 8) & 0xFF), (BYTE)((v >> 16) & 0xFF));
+    return Color(255, 0, 120, 212);
+}
+
+static Color Lighten(Color c, float k) {
+    return Color(c.GetA(),
+        (BYTE)(c.GetR() + (255 - c.GetR()) * k),
+        (BYTE)(c.GetG() + (255 - c.GetG()) * k),
+        (BYTE)(c.GetB() + (255 - c.GetB()) * k));
+}
+
 struct Theme {
-    COLORREF bg     = RGB(32, 32, 32);
-    COLORREF card   = RGB(44, 44, 44);
-    COLORREF hover  = RGB(55, 55, 55);
-    COLORREF text   = RGB(255, 255, 255);
-    COLORREF sub    = RGB(160, 160, 160);
-    COLORREF accent = RGB(0, 120, 212);
-    COLORREF off    = RGB(85, 85, 85);
-    COLORREF line   = RGB(60, 60, 60);
-    HFONT fNormal = nullptr, fSmall = nullptr, fTitle = nullptr;
+    bool  light = false;
+    Color text{255,255,255,255}, sub{165,255,255,255};
+    Color accent{255,76,194,255};
+    Color card{16,255,255,255}, hover{30,255,255,255}, border{26,255,255,255};
+    Color offBorder{150,255,255,255}, offKnob{170,255,255,255};
+    Color solidBg{255,32,32,32};
+    Font* fBody = nullptr; Font* fSmall = nullptr; Font* fTitle = nullptr;
 };
 
-static void FillRound(HDC dc, RECT r, int radius, COLORREF c) {
-    HBRUSH b = CreateSolidBrush(c);
-    HPEN   p = CreatePen(PS_SOLID, 1, c);
-    HGDIOBJ ob = SelectObject(dc, b), op = SelectObject(dc, p);
-    RoundRect(dc, r.left, r.top, r.right, r.bottom, radius * 2, radius * 2);
-    SelectObject(dc, ob);
-    SelectObject(dc, op);
-    DeleteObject(b);
-    DeleteObject(p);
+static RectF ToRF(const RECT& r) {
+    return RectF((REAL)r.left, (REAL)r.top, (REAL)(r.right - r.left), (REAL)(r.bottom - r.top));
 }
 
-static void Text(HDC dc, const std::wstring& s, RECT r, COLORREF c, HFONT f,
-                 UINT flags = DT_LEFT | DT_VCENTER) {
-    SetTextColor(dc, c);
-    HGDIOBJ old = SelectObject(dc, f);
-    DrawTextW(dc, s.c_str(), -1, &r, flags | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
-    SelectObject(dc, old);
+static void RoundPath(GraphicsPath& p, const RectF& r, float rad) {
+    float d = rad * 2.0f;
+    p.AddArc(r.X, r.Y, d, d, 180, 90);
+    p.AddArc(r.GetRight() - d, r.Y, d, d, 270, 90);
+    p.AddArc(r.GetRight() - d, r.GetBottom() - d, d, d, 0, 90);
+    p.AddArc(r.X, r.GetBottom() - d, d, d, 90, 90);
+    p.CloseFigure();
+}
+
+static void FillRound(Graphics* g, const RECT& r, int radius, Color c) {
+    GraphicsPath p; RoundPath(p, ToRF(r), (float)radius);
+    SolidBrush b(c); g->FillPath(&b, &p);
+}
+
+static void StrokeRound(Graphics* g, const RECT& r, int radius, Color c, float w = 1.0f) {
+    GraphicsPath p; RectF rf = ToRF(r); rf.Inflate(-w / 2, -w / 2);
+    RoundPath(p, rf, (float)radius);
+    Pen pen(c, w); g->DrawPath(&pen, &p);
+}
+
+static void Text(Graphics* g, const std::wstring& s, RECT r, Color c, const Font* f,
+                 StringAlignment h = StringAlignmentNear) {
+    SolidBrush b(c);
+    StringFormat sf;
+    sf.SetAlignment(h);
+    sf.SetLineAlignment(StringAlignmentCenter);
+    sf.SetTrimming(StringTrimmingEllipsisCharacter);
+    sf.SetFormatFlags(StringFormatFlagsNoWrap);
+    g->DrawString(s.c_str(), -1, f, ToRF(r), &sf, &b);
 }
 
 // ============================================================
-//  ITEM: classe base di ogni elemento del pannello
+//  ITEM
 // ============================================================
 struct DrawCtx {
-    HDC dc;
-    RECT r;          // rettangolo dell'item (coordinate finestra)
-    bool hot;        // mouse sopra l'item
-    POINT m;         // mouse relativo all'angolo in alto a sinistra dell'item
+    Graphics* g;
+    RECT r;
+    bool hot;
+    POINT m;
     const Theme& t;
 };
 
 class Item {
 public:
     virtual ~Item() = default;
-    virtual int  Height() const = 0;                    // altezza a 96 DPI
+    virtual int  Height() const = 0;
     virtual void Draw(const DrawCtx& c) = 0;
-    virtual bool Click(POINT /*rel*/) { return false; } // true = l'altezza e' cambiata
+    virtual bool Click(POINT /*rel*/) { return false; }
     virtual bool Interactive() const { return true; }
-    virtual void Tick() {}                              // chiamato ogni secondo a pannello aperto
+    virtual void Tick() {}
 };
 
 // ---------- ON / OFF ----------
@@ -87,24 +125,33 @@ public:
     int Height() const override { return 52; }
 
     void Draw(const DrawCtx& c) override {
+        Graphics* g = c.g;
         const RECT& r = c.r;
         int pad = S(12);
-        if (c.hot) FillRound(c.dc, r, S(6), c.t.hover);
+        if (c.hot) FillRound(g, r, S(6), c.t.hover);
 
         int textRight = r.right - S(70);
         if (desc_.empty()) {
-            Text(c.dc, label_, {r.left + pad, r.top, textRight, r.bottom}, c.t.text, c.t.fNormal);
+            Text(g, label_, {r.left + pad, r.top, textRight, r.bottom}, c.t.text, c.t.fBody);
         } else {
-            Text(c.dc, label_, {r.left + pad, r.top + S(8), textRight, r.top + S(28)}, c.t.text, c.t.fNormal);
-            Text(c.dc, desc_, {r.left + pad, r.top + S(28), textRight, r.bottom - S(6)}, c.t.sub, c.t.fSmall);
+            Text(g, label_, {r.left + pad, r.top + S(8), textRight, r.top + S(28)}, c.t.text, c.t.fBody);
+            Text(g, desc_,  {r.left + pad, r.top + S(28), textRight, r.bottom - S(6)}, c.t.sub, c.t.fSmall);
         }
 
         int sw = S(40), sh = S(20);
         int sx = r.right - pad - sw, sy = r.top + (r.bottom - r.top - sh) / 2;
-        FillRound(c.dc, {sx, sy, sx + sw, sy + sh}, sh / 2, on_ ? c.t.accent : c.t.off);
-        int k = sh - S(8);
+        RECT track{sx, sy, sx + sw, sy + sh};
+        int k  = sh - S(8);
         int kx = on_ ? sx + sw - S(4) - k : sx + S(4);
-        FillRound(c.dc, {kx, sy + S(4), kx + k, sy + S(4) + k}, k / 2, RGB(255, 255, 255));
+        RECT knob{kx, sy + S(4), kx + k, sy + S(4) + k};
+
+        if (on_) {
+            FillRound(g, track, sh / 2, c.t.accent);
+            FillRound(g, knob, k / 2, Color(255, 255, 255, 255));
+        } else {
+            StrokeRound(g, track, sh / 2, c.t.offBorder);
+            FillRound(g, knob, k / 2, c.t.offKnob);
+        }
     }
 
     bool Click(POINT) override { Set(!on_); return false; }
@@ -126,7 +173,6 @@ public:
         if (!opts_.empty() && (sel_ < 0 || sel_ >= (int)opts_.size())) sel_ = 0;
     }
 
-    // Opzionale: indice "vero" corrente, riletto ogni secondo (sync con la realta')
     void Sync(std::function<int()> fn) { sync_ = std::move(fn); }
     void Tick() override {
         if (sync_) {
@@ -138,39 +184,37 @@ public:
     int Height() const override { return 52 + (open_ ? (int)opts_.size() * 32 + 4 : 0); }
 
     void Draw(const DrawCtx& c) override {
+        Graphics* g = c.g;
         const RECT& r = c.r;
         int pad = S(12), head = S(52);
-        bool hotHead = c.hot && c.m.y < head;
-        if (hotHead) FillRound(c.dc, {r.left, r.top, r.right, r.top + head}, S(6), c.t.hover);
+        if (c.hot && c.m.y < head)
+            FillRound(g, {r.left, r.top, r.right, r.top + head}, S(6), c.t.hover);
 
-        Text(c.dc, label_, {r.left + pad, r.top, r.right - S(150), r.top + head}, c.t.text, c.t.fNormal);
-        Text(c.dc, opts_.empty() ? L"" : opts_[sel_], {r.right - S(150), r.top, r.right - pad - S(20), r.top + head},
-             c.t.sub, c.t.fNormal, DT_RIGHT | DT_VCENTER);
+        Text(g, label_, {r.left + pad, r.top, r.right - S(150), r.top + head}, c.t.text, c.t.fBody);
+        Text(g, opts_.empty() ? L"" : opts_[sel_],
+             {r.right - S(150), r.top, r.right - pad - S(20), r.top + head},
+             c.t.sub, c.t.fBody, StringAlignmentFar);
 
-        // freccetta
-        HPEN p = CreatePen(PS_SOLID, S(2) > 1 ? S(2) : 1, c.t.sub);
-        HGDIOBJ op = SelectObject(c.dc, p);
-        int cx = r.right - pad - S(6), cy = r.top + head / 2, d = S(4);
+        Pen pen(c.t.sub, 1.6f);
+        pen.SetStartCap(LineCapRound);
+        pen.SetEndCap(LineCapRound);
+        float cx = (float)(r.right - pad - S(6)), cy = (float)(r.top + head / 2), d = (float)S(4);
         if (!open_) {
-            MoveToEx(c.dc, cx - d, cy - d / 2, nullptr);
-            LineTo(c.dc, cx, cy + d / 2);
-            LineTo(c.dc, cx + d + 1, cy - d / 2 - 1);
+            g->DrawLine(&pen, cx - d, cy - d / 2, cx, cy + d / 2);
+            g->DrawLine(&pen, cx, cy + d / 2, cx + d, cy - d / 2);
         } else {
-            MoveToEx(c.dc, cx - d, cy + d / 2, nullptr);
-            LineTo(c.dc, cx, cy - d / 2);
-            LineTo(c.dc, cx + d + 1, cy + d / 2 + 1);
+            g->DrawLine(&pen, cx - d, cy + d / 2, cx, cy - d / 2);
+            g->DrawLine(&pen, cx, cy - d / 2, cx + d, cy + d / 2);
         }
-        SelectObject(c.dc, op);
-        DeleteObject(p);
 
         if (!open_) return;
         for (int i = 0; i < (int)opts_.size(); ++i) {
             RECT o{r.left + S(8), r.top + head + i * S(32), r.right - S(8), r.top + head + (i + 1) * S(32)};
             bool h = c.hot && c.m.y >= o.top - r.top && c.m.y < o.bottom - r.top;
-            if (h) FillRound(c.dc, o, S(6), c.t.hover);
+            if (h) FillRound(g, o, S(6), c.t.hover);
             if (i == sel_)
-                FillRound(c.dc, {o.left + S(4), o.top + S(9), o.left + S(7), o.bottom - S(9)}, S(1), c.t.accent);
-            Text(c.dc, opts_[i], {o.left + S(16), o.top, o.right - S(8), o.bottom}, c.t.text, c.t.fNormal);
+                FillRound(g, {o.left + S(4), o.top + S(9), o.left + S(7), o.bottom - S(9)}, S(2), c.t.accent);
+            Text(g, opts_[i], {o.left + S(16), o.top, o.right - S(8), o.bottom}, c.t.text, c.t.fBody);
         }
     }
 
@@ -195,7 +239,7 @@ private:
     std::function<int()> sync_;
 };
 
-// ---------- CASELLA INFO (si aggiorna ogni secondo) ----------
+// ---------- CASELLA INFO ----------
 class InfoItem : public Item {
 public:
     InfoItem(std::wstring label, std::function<std::wstring()> provider)
@@ -207,10 +251,11 @@ public:
 
     void Draw(const DrawCtx& c) override {
         const RECT& r = c.r;
-        FillRound(c.dc, r, S(6), c.t.card);
+        FillRound(c.g, r, S(8), c.t.card);
+        StrokeRound(c.g, r, S(8), c.t.border);
         int pad = S(12);
-        Text(c.dc, label_, {r.left + pad, r.top + S(8), r.right - pad, r.top + S(26)}, c.t.sub, c.t.fSmall);
-        Text(c.dc, value_, {r.left + pad, r.top + S(26), r.right - pad, r.bottom - S(6)}, c.t.text, c.t.fNormal);
+        Text(c.g, label_, {r.left + pad, r.top + S(8), r.right - pad, r.top + S(26)}, c.t.sub, c.t.fSmall);
+        Text(c.g, value_, {r.left + pad, r.top + S(26), r.right - pad, r.bottom - S(6)}, c.t.text, c.t.fBody);
     }
 
 private:
@@ -218,7 +263,7 @@ private:
     std::function<std::wstring()> fn_;
 };
 
-// ---------- PULSANTE (esegue un'azione) ----------
+// ---------- PULSANTE ----------
 class ButtonItem : public Item {
 public:
     ButtonItem(std::wstring label, std::function<void()> cb)
@@ -227,8 +272,9 @@ public:
     int Height() const override { return 40; }
 
     void Draw(const DrawCtx& c) override {
-        FillRound(c.dc, c.r, S(6), c.hot ? c.t.hover : c.t.card);
-        Text(c.dc, label_, c.r, c.t.text, c.t.fNormal, DT_CENTER | DT_VCENTER);
+        FillRound(c.g, c.r, S(8), c.hot ? c.t.hover : c.t.card);
+        StrokeRound(c.g, c.r, S(8), c.t.border);
+        Text(c.g, label_, c.r, c.t.text, c.t.fBody, StringAlignmentCenter);
     }
 
     bool Click(POINT) override { if (cb_) cb_(); return false; }
@@ -239,8 +285,12 @@ private:
 };
 
 // ============================================================
-//  FLYOUT: la finestra del pannello
+//  FLYOUT: acrylic dinamico + rendering GDI+ con alpha vero
 // ============================================================
+struct ACCENT_POLICY { DWORD AccentState; DWORD AccentFlags; DWORD GradientColor; DWORD AnimationId; };
+struct WCA_DATA { DWORD Attribute; PVOID pvData; SIZE_T cbData; };
+typedef BOOL (WINAPI *SetWCAFn)(HWND, WCA_DATA*);
+
 class Flyout {
 public:
     template <class T, class... A>
@@ -254,9 +304,11 @@ public:
         g_dpi = GetDeviceCaps(sdc, LOGPIXELSX);
         ReleaseDC(nullptr, sdc);
 
-        th_.fNormal = MakeFont(15, FW_NORMAL);
-        th_.fSmall  = MakeFont(12, FW_NORMAL);
-        th_.fTitle  = MakeFont(16, FW_SEMIBOLD);
+        fam_ = new FontFamily(L"Segoe UI Variable Text");
+        if (fam_->GetLastStatus() != Ok) { delete fam_; fam_ = new FontFamily(L"Segoe UI"); }
+        th_.fBody  = new Font(fam_, (REAL)S(14), FontStyleRegular, UnitPixel);
+        th_.fSmall = new Font(fam_, (REAL)S(12), FontStyleRegular, UnitPixel);
+        th_.fTitle = new Font(fam_, (REAL)S(15), FontStyleBold,    UnitPixel);
 
         WNDCLASSEXW wc{};
         wc.cbSize = sizeof(wc);
@@ -264,22 +316,31 @@ public:
         wc.lpfnWndProc = &Flyout::Proc;
         wc.hInstance = hi;
         wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.hbrBackground = nullptr;              // niente erase opaco
         wc.lpszClassName = L"TrayToolsFlyout";
         RegisterClassExW(&wc);
 
         hwnd_ = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, wc.lpszClassName, L"TrayTools",
                                 WS_POPUP, 0, 0, 10, 10, nullptr, nullptr, hi, this);
 
-        // Angoli arrotondati e bordo (Windows 11; su Windows 10 vengono ignorati)
-        int corner = 2;                       // DWMWCP_ROUND
-        COLORREF border = th_.line;
-        DwmSetWindowAttribute(hwnd_, 33, &corner, sizeof(corner));   // DWMWA_WINDOW_CORNER_PREFERENCE
-        DwmSetWindowAttribute(hwnd_, 34, &border, sizeof(border));   // DWMWA_BORDER_COLOR
+        int corner = 2;                          // DWMWCP_ROUND
+        DwmSetWindowAttribute(hwnd_, 33, &corner, sizeof(corner));
+
+        setWCA_ = (SetWCAFn)GetProcAddress(GetModuleHandleW(L"user32.dll"),
+                                           "SetWindowCompositionAttribute");
+    }
+
+    void Shutdown() {
+        delete th_.fBody;  th_.fBody  = nullptr;
+        delete th_.fSmall; th_.fSmall = nullptr;
+        delete th_.fTitle; th_.fTitle = nullptr;
+        delete fam_;       fam_ = nullptr;
+        if (dib_) { DeleteObject(dib_); dib_ = nullptr; }
     }
 
     void Toggle() {
         if (IsWindowVisible(hwnd_)) Hide();
-        else if (GetTickCount64() - lastHide_ > 250) Show();   // evita riapertura immediata dopo il click sull'icona
+        else if (GetTickCount64() - lastHide_ > 250) Show();
     }
 
 private:
@@ -287,6 +348,12 @@ private:
     std::vector<std::unique_ptr<Item>> items_;
     std::vector<RECT> rects_;
     Theme th_;
+    FontFamily* fam_ = nullptr;
+    SetWCAFn setWCA_ = nullptr;
+    bool acrylic_ = false;
+    HBITMAP dib_ = nullptr;
+    void* bits_ = nullptr;
+    SIZE bb_{};
     SIZE size_{};
     RECT wa_{};
     int hot_ = -1;
@@ -294,10 +361,61 @@ private:
     bool tracking_ = false;
     ULONGLONG lastHide_ = 0;
 
-    HFONT MakeFont(int px, int weight) {
-        return CreateFontW(-S(px), 0, 0, 0, weight, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                           OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                           DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+    void ApplyTheme() {
+        th_.light = LightTheme();
+        Color acc = SystemAccent();
+        if (th_.light) {
+            th_.text = Color(230, 0, 0, 0);        th_.sub = Color(150, 0, 0, 0);
+            th_.card = Color(12, 0, 0, 0);         th_.hover = Color(20, 0, 0, 0);
+            th_.border = Color(16, 0, 0, 0);
+            th_.offBorder = Color(120, 0, 0, 0);   th_.offKnob = Color(140, 0, 0, 0);
+            th_.accent = acc;
+            th_.solidBg = Color(255, 243, 243, 243);
+        } else {
+            th_.text = Color(255, 255, 255, 255);  th_.sub = Color(165, 255, 255, 255);
+            th_.card = Color(16, 255, 255, 255);   th_.hover = Color(30, 255, 255, 255);
+            th_.border = Color(26, 255, 255, 255);
+            th_.offBorder = Color(150, 255, 255, 255); th_.offKnob = Color(170, 255, 255, 255);
+            th_.accent = Lighten(acc, 0.2f);
+            th_.solidBg = Color(255, 32, 32, 32);
+        }
+    }
+
+    void SetAcrylic() {
+        acrylic_ = false;
+        // >>> REGOLA QUI la trasparenza: 0x00 = solo blur, 0xFF = tinta piena <<<
+        DWORD tintAlpha = 0x99;
+        DWORD tint = (tintAlpha << 24) | (th_.light ? 0x00F3F3F3u : 0x00202020u);
+
+        if (setWCA_) {
+            ACCENT_POLICY p{4 /*ACCENT_ENABLE_ACRYLICBLURBEHIND*/, 0, tint, 0};
+            WCA_DATA d{19 /*WCA_ACCENT_POLICY*/, &p, sizeof(p)};
+            if (setWCA_(hwnd_, &d)) { acrylic_ = true; return; }
+        }
+        // Fallback ufficiale Windows 11 22H2+: DWMSBT_TRANSIENTWINDOW (acrylic)
+        MARGINS mg{-1, -1, -1, -1};
+        DwmExtendFrameIntoClientArea(hwnd_, &mg);
+        int type = 3;
+        if (SUCCEEDED(DwmSetWindowAttribute(hwnd_, 38, &type, sizeof(type)))) acrylic_ = true;
+    }
+
+    void UpdateBorder() {
+        COLORREF b = th_.light ? RGB(205, 205, 205) : RGB(70, 70, 70);
+        DwmSetWindowAttribute(hwnd_, 34, &b, sizeof(b));
+    }
+
+    void EnsureBB(int w, int h) {
+        if (dib_ && bb_.cx == w && bb_.cy == h) return;
+        if (dib_) { DeleteObject(dib_); dib_ = nullptr; }
+        BITMAPINFO bi{};
+        bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bi.bmiHeader.biWidth = w;
+        bi.bmiHeader.biHeight = -h;
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 32;
+        bi.bmiHeader.biCompression = BI_RGB;
+        dib_ = CreateDIBSection(nullptr, &bi, DIB_RGB_COLORS, &bits_, nullptr, 0);
+        bb_ = {w, h};
     }
 
     void Layout() {
@@ -325,6 +443,10 @@ private:
         GetMonitorInfoW(MonitorFromPoint(cp, MONITOR_DEFAULTTONEAREST), &mi);
         wa_ = mi.rcWork;
 
+        ApplyTheme();
+        SetAcrylic();
+        UpdateBorder();
+
         for (auto& it : items_) it->Tick();
         hot_ = -1;
         Layout();
@@ -346,19 +468,18 @@ private:
         return -1;
     }
 
-    void Paint(HDC dc, RECT rc) {
-        HBRUSH bg = CreateSolidBrush(th_.bg);
-        FillRect(dc, &rc, bg);
-        DeleteObject(bg);
-        SetBkMode(dc, TRANSPARENT);
+    void Paint(Graphics* g, RECT rc) {
+        if (!acrylic_)
+            FillRound(g, {0, 0, rc.right, rc.bottom}, S(8), th_.solidBg);
 
-        Text(dc, L"Tray Tools", {S(16), 0, rc.right - S(16), S(44)}, th_.text, th_.fTitle);
+        std::wstring title = acrylic_ ? L"Tray Tools" : L"Tray Tools   ·   blur non attivo";
+        Text(g, title, {S(16), 0, rc.right - S(16), S(44)}, th_.text, th_.fTitle);
 
         for (size_t i = 0; i < items_.size(); ++i) {
             const RECT& r = rects_[i];
             bool hot = ((int)i == hot_) && items_[i]->Interactive();
             POINT rel{mouse_.x - r.left, mouse_.y - r.top};
-            items_[i]->Draw({dc, r, hot, rel, th_});
+            items_[i]->Draw({g, r, hot, rel, th_});
         }
     }
 
@@ -384,14 +505,33 @@ private:
             HDC dc = BeginPaint(h, &ps);
             RECT rc;
             GetClientRect(h, &rc);
-            HDC mem = CreateCompatibleDC(dc);
-            HBITMAP bmp = CreateCompatibleBitmap(dc, rc.right, rc.bottom);
-            HGDIOBJ old = SelectObject(mem, bmp);
-            Paint(mem, rc);
-            BitBlt(dc, 0, 0, rc.right, rc.bottom, mem, 0, 0, SRCCOPY);
-            SelectObject(mem, old);
-            DeleteObject(bmp);
-            DeleteDC(mem);
+            int w = rc.right, hh = rc.bottom;
+
+            // 1) pulisci la superficie a alpha 0: GDI scrive alpha 0,
+            //    cosi' i pixel vuoti lasciano vedere il blur VIVO di DWM
+            HBRUSH black = CreateSolidBrush(RGB(0, 0, 0));
+            FillRect(dc, &rc, black);
+            DeleteObject(black);
+
+            // 2) disegna il contenuto in un DIB premoltiplicato (GDI+)
+            EnsureBB(w, hh);
+            if (dib_) {
+                memset(bits_, 0, (size_t)w * hh * 4);
+                {
+                    Bitmap bmp(w, hh, w * 4, PixelFormat32bppPARGB, (BYTE*)bits_);
+                    Graphics g(&bmp);
+                    g.SetSmoothingMode(SmoothingModeAntiAlias);
+                    g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
+                    Paint(&g, rc);
+                }
+                // 3) componi con alpha vero sul vetro (AlphaBlend scrive l'alpha)
+                HDC mem = CreateCompatibleDC(dc);
+                HGDIOBJ old = SelectObject(mem, dib_);
+                BLENDFUNCTION bf{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+                AlphaBlend(dc, 0, 0, w, hh, mem, 0, 0, w, hh, bf);
+                SelectObject(mem, old);
+                DeleteDC(mem);
+            }
             EndPaint(h, &ps);
             return 0;
         }
@@ -434,6 +574,14 @@ private:
             InvalidateRect(h, nullptr, FALSE);
             return 0;
 
+        case WM_SETTINGCHANGE:
+        case WM_DWMCOLORIZATIONCOLORCHANGED:
+            ApplyTheme();
+            SetAcrylic();
+            UpdateBorder();
+            InvalidateRect(h, nullptr, FALSE);
+            return 0;
+
         case WM_ACTIVATE:
             if (LOWORD(w) == WA_INACTIVE) Hide();
             return 0;
@@ -447,7 +595,7 @@ private:
 };
 
 // ============================================================
-//  TRAY: icona nell'area di notifica
+//  TRAY
 // ============================================================
 class Tray {
 public:
@@ -465,18 +613,17 @@ public:
         wcscpy_s(nid_.szTip, tip);
         Shell_NotifyIconW(NIM_MODIFY, &nid_);
     }
-    void Readd()  { Shell_NotifyIconW(NIM_ADD, &nid_); }   // dopo un riavvio di Explorer
+    void Readd()  { Shell_NotifyIconW(NIM_ADD, &nid_); }
     void Remove() { Shell_NotifyIconW(NIM_DELETE, &nid_); }
 
 private:
     NOTIFYICONDATAW nid_{};
 };
 
-// La finestra principale: dichiarata qui perche' le feature le inviano messaggi
 static HWND g_main = nullptr;
 
 // ============================================================
-//  FEATURE: logica delle funzioni (una classe per feature)
+//  FEATURE
 // ============================================================
 class KeyboardLock {
 public:
@@ -498,16 +645,14 @@ private:
             const KBDLLHOOKSTRUCT* k = (const KBDLLHOOKSTRUCT*)lp;
             bool down = !(k->flags & LLKHF_UP);
 
-            // tracciamo i modificatori da soli (i tasti bloccati non aggiornano GetAsyncKeyState)
             if (k->vkCode == VK_LCONTROL || k->vkCode == VK_RCONTROL || k->vkCode == VK_CONTROL) ctrl_ = down;
             if (k->vkCode == VK_LMENU    || k->vkCode == VK_RMENU    || k->vkCode == VK_MENU)    alt_  = down;
 
-            // SBLOCCO DI EMERGENZA: Ctrl+Alt+K funziona sempre, anche a pannello chiuso
             if (down && k->vkCode == 'K' && ctrl_ && alt_) {
-                PostMessageW(g_main, WM_UNLOCKKB, 0, 0);   // lo sblocco vero avviene nel message loop
+                PostMessageW(g_main, WM_UNLOCKKB, 0, 0);
                 return 1;
             }
-            return 1;   // blocca tutti gli altri tasti
+            return 1;
         }
         return CallNextHookEx(nullptr, code, wp, lp);
     }
@@ -516,7 +661,6 @@ private:
     static inline bool alt_ = false;
 };
 
-// ---------- PIANI ENERGETICI ----------
 class PowerPlans {
 public:
     static void Init() {
@@ -532,7 +676,7 @@ public:
             DWORD bytes = sizeof(buf);
             std::wstring name;
             if (PowerReadFriendlyName(nullptr, &g, nullptr, nullptr,
-                          (UCHAR*)buf, &bytes) == ERROR_SUCCESS) {
+                                      (UCHAR*)buf, &bytes) == ERROR_SUCCESS) {
                 name.assign(buf, bytes / sizeof(wchar_t));
                 while (!name.empty() && name.back() == L'\0') name.pop_back();
             }
@@ -553,7 +697,7 @@ public:
         if (PowerGetActiveScheme(nullptr, &active) == ERROR_SUCCESS && active) {
             for (size_t i = 0; i < plans_.size(); ++i)
                 if (IsEqualGUID(plans_[i].guid, *active)) { idx = (int)i; break; }
-            LocalFree(active);   // il sistema alloca il GUID, va liberato
+            LocalFree(active);
         }
         return idx;
     }
@@ -568,7 +712,6 @@ private:
     static inline std::vector<Plan> plans_;
 };
 
-// ---------- RESTA SVEGLIO (anti-sonno) ----------
 class KeepAwake {
 public:
     static void Set(bool on) {
@@ -584,8 +727,8 @@ static UINT        g_wmTaskbar = 0;
 static Tray        g_tray;
 static Flyout      g_flyout;
 static ToggleItem* g_kbToggle = nullptr;
+static ULONG_PTR   g_gdip = 0;
 
-// >>> QUI AGGIUNGI LE NUOVE FEATURE <<<
 static void RegisterFeatures() {
     g_kbToggle = g_flyout.Add<ToggleItem>(L"Blocca tastiera", L"Disattiva tutti i tasti (sblocco: Ctrl+Alt+K)",
         [](bool on) {
@@ -611,7 +754,7 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (l == WM_LBUTTONUP || l == WM_RBUTTONUP) g_flyout.Toggle();
         return 0;
     case WM_UNLOCKKB:
-        if (g_kbToggle) g_kbToggle->Set(false);   // aggiorna switch, hook e tooltip
+        if (g_kbToggle) g_kbToggle->Set(false);
         return 0;
     case WM_CLOSE:
         DestroyWindow(h);
@@ -620,6 +763,7 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         KeyboardLock::Set(false);
         KeepAwake::Set(false);
         g_tray.Remove();
+        g_flyout.Shutdown();
         PostQuitMessage(0);
         return 0;
     }
@@ -627,11 +771,12 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 }
 
 int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
-    // Istanza singola: se e' gia' in esecuzione, esci subito
     HANDLE mutex = CreateMutexW(nullptr, TRUE, L"TrayTools_SingleInstance");
     if (GetLastError() == ERROR_ALREADY_EXISTS) { CloseHandle(mutex); return 0; }
 
     SetProcessDPIAware();
+    GdiplusStartupInput gdiInput;
+    GdiplusStartup(&g_gdip, &gdiInput, nullptr);
     g_wmTaskbar = RegisterWindowMessageW(L"TaskbarCreated");
 
     WNDCLASSW wc{};
@@ -650,6 +795,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
+    GdiplusShutdown(g_gdip);
     CloseHandle(mutex);
     return 0;
 }
