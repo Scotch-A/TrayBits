@@ -1,7 +1,9 @@
 // TrayBits v5.0 - flyout in stile Windows 11
+//  - unica feature: blocco tastiera (sblocco di emergenza Ctrl+Alt+K)
+//  - icona promossa fuori dal menu "^", visibile accanto alla freccetta
 //  - rendering atomico: nessun flicker in hover
 //  - metriche e tipografia allineate a Windows 11 (Body 14 / Caption 12 / BodyStrong 14)
-//  - acrylic dinamico, tema e accento di sistema, feature estensibili a Item
+//  - acrylic dinamico, tema e accento di sistema, architettura a Item estensibile
 #ifndef UNICODE
 #define UNICODE
 #endif
@@ -11,7 +13,6 @@
 #include <windows.h>
 #include <shellapi.h>
 #include <dwmapi.h>
-#include <powrprof.h>
 #include <gdiplus.h>
 
 #include <functional>
@@ -26,8 +27,6 @@ using namespace Gdiplus;
 
 // ============================================================
 //  METRICHE (valori a 96 DPI, scalati con S())
-//  Riferimento Windows 11: righe compatte, controlli raggio 4,
-//  superficie raggio 8, switch 40x20, pulsante 32.
 // ============================================================
 namespace M {
     const int PanelW   = 320;   // larghezza flyout
@@ -89,7 +88,7 @@ struct Theme {
 };
 
 // ============================================================
-//  HELPER DI DISIGNO (GDI+, antialias)
+//  HELPER DI DISEGNO (GDI+, antialias)
 // ============================================================
 static RectF ToRF(const RECT& r) {
     return RectF((REAL)r.left, (REAL)r.top, (REAL)(r.right - r.left), (REAL)(r.bottom - r.top));
@@ -125,12 +124,12 @@ static void Text(Graphics* g, const std::wstring& s, RECT r, Color c, const Font
     sf.SetAlignment(h);
     sf.SetLineAlignment(StringAlignmentCenter);
     sf.SetTrimming(StringTrimmingEllipsisCharacter);
-    sf.SetFormatFlags(StringFormatFlagsNoWrap | StringFormatFlagsNoClip);
+    sf.SetFormatFlags(StringFormatFlagsNoWrap);
     g->DrawString(s.c_str(), -1, f, ToRF(r), &sf, &b);
 }
 
 // ============================================================
-//  ITEM
+//  ITEM: architettura estensibile del pannello
 // ============================================================
 struct DrawCtx {
     Graphics* g;
@@ -201,7 +200,7 @@ private:
     std::function<void(bool)> cb_;
 };
 
-// ---------- MENU A TENDINA ----------
+// ---------- MENU A TENDINA (disponibile per future feature) ----------
 class DropdownItem : public Item {
 public:
     DropdownItem(std::wstring label, std::vector<std::wstring> options, int selected,
@@ -278,7 +277,7 @@ private:
     std::function<int()> sync_;
 };
 
-// ---------- CASELLA INFO ----------
+// ---------- CASELLA INFO (disponibile per future feature) ----------
 class InfoItem : public Item {
 public:
     InfoItem(std::wstring label, std::function<std::wstring()> provider)
@@ -664,6 +663,69 @@ private:
     NOTIFYICONDATAW nid_{};
 };
 
+// ============================================================
+//  PROMOZIONE ICONA: fuori dal menu "^", visibile sulla barra
+//
+//  Windows non espone un'API per questo: la visibilita' e' una
+//  scelta dell'utente (Impostazioni > Personalizzazione > Barra
+//  delle applicazioni > Altre icone della barra applicazioni).
+//  Su Windows 11 22H2+ tale scelta e' persistita in
+//  HKCU\Control Panel\NotifyIconSettings\<id> -> IsPromoted.
+//  Qui la allineiamo alla preferenza dell'app, scrivendo solo
+//  se necessario. Se la chiave non esiste (Windows 10 o build
+//  diverse) non fa nulla: resta valida la via manuale.
+// ============================================================
+class TrayPromotion {
+public:
+    static bool Apply() {
+        const DWORD CAP = MAX_PATH * 2;
+        wchar_t exe[MAX_PATH * 2];
+        DWORD n = GetModuleFileNameW(nullptr, exe, CAP);
+        if (n == 0 || n >= CAP) return false;
+
+        HKEY root = nullptr;
+        if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Control Panel\\NotifyIconSettings",
+                          0, KEY_READ | KEY_WRITE, &root) != ERROR_SUCCESS)
+            return false;
+
+        bool changed = false;
+        for (DWORD i = 0; ; ++i) {
+            wchar_t name[256];
+            DWORD len = 256;
+            if (RegEnumKeyExW(root, i, name, &len, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS)
+                break;
+
+            HKEY k = nullptr;
+            if (RegOpenKeyExW(root, name, 0, KEY_READ | KEY_WRITE, &k) != ERROR_SUCCESS)
+                continue;
+
+            wchar_t path[MAX_PATH * 2];
+            DWORD sz = sizeof(path), type = 0;
+            if (RegQueryValueExW(k, L"ExecutablePath", nullptr, &type,
+                                 (BYTE*)path, &sz) == ERROR_SUCCESS && type == REG_SZ) {
+                DWORD chars = sz / sizeof(wchar_t);
+                path[(chars < CAP) ? chars : CAP - 1] = L'\0';
+
+                if (lstrcmpiW(path, exe) == 0) {
+                    DWORD v = 0, vsz = sizeof(v), vt = 0;
+                    bool already = (RegQueryValueExW(k, L"IsPromoted", nullptr, &vt,
+                                                     (BYTE*)&v, &vsz) == ERROR_SUCCESS
+                                    && vt == REG_DWORD && v == 1);
+                    if (!already) {
+                        v = 1;
+                        if (RegSetValueExW(k, L"IsPromoted", 0, REG_DWORD,
+                                           (const BYTE*)&v, sizeof(v)) == ERROR_SUCCESS)
+                            changed = true;
+                    }
+                }
+            }
+            RegCloseKey(k);
+        }
+        RegCloseKey(root);
+        return changed;
+    }
+};
+
 static HWND g_main = nullptr;
 
 // ============================================================
@@ -692,76 +754,18 @@ private:
             if (k->vkCode == VK_LCONTROL || k->vkCode == VK_RCONTROL || k->vkCode == VK_CONTROL) ctrl_ = down;
             if (k->vkCode == VK_LMENU    || k->vkCode == VK_RMENU    || k->vkCode == VK_MENU)    alt_  = down;
 
+            // sblocco di emergenza: funziona sempre, anche a pannello chiuso
             if (down && k->vkCode == 'K' && ctrl_ && alt_) {
                 PostMessageW(g_main, WM_UNLOCKKB, 0, 0);
                 return 1;
             }
-            return 1;
+            return 1;   // blocca tutti gli altri tasti
         }
         return CallNextHookEx(nullptr, code, wp, lp);
     }
     static inline HHOOK hook_ = nullptr;
     static inline bool ctrl_ = false;
     static inline bool alt_ = false;
-};
-
-class PowerPlans {
-public:
-    static void Init() {
-        plans_.clear();
-        for (DWORD i = 0; ; ++i) {
-            GUID g;
-            DWORD sz = sizeof(g);
-            if (PowerEnumerate(nullptr, nullptr, nullptr, ACCESS_SCHEME, i,
-                               (UCHAR*)&g, &sz) != ERROR_SUCCESS)
-                break;
-
-            wchar_t buf[256];
-            DWORD bytes = sizeof(buf);
-            std::wstring name;
-            if (PowerReadFriendlyName(nullptr, &g, nullptr, nullptr,
-                                      (UCHAR*)buf, &bytes) == ERROR_SUCCESS) {
-                name.assign(buf, bytes / sizeof(wchar_t));
-                while (!name.empty() && name.back() == L'\0') name.pop_back();
-            }
-            if (name.empty()) name = L"Piano " + std::to_wstring(i + 1);
-            plans_.push_back({g, name});
-        }
-    }
-
-    static std::vector<std::wstring> Names() {
-        std::vector<std::wstring> v;
-        for (const auto& p : plans_) v.push_back(p.name);
-        return v;
-    }
-
-    static int ActiveIndex() {
-        GUID* active = nullptr;
-        int idx = 0;
-        if (PowerGetActiveScheme(nullptr, &active) == ERROR_SUCCESS && active) {
-            for (size_t i = 0; i < plans_.size(); ++i)
-                if (IsEqualGUID(plans_[i].guid, *active)) { idx = (int)i; break; }
-            LocalFree(active);
-        }
-        return idx;
-    }
-
-    static void Set(int i) {
-        if (i >= 0 && i < (int)plans_.size())
-            PowerSetActiveScheme(nullptr, &plans_[i].guid);
-    }
-
-private:
-    struct Plan { GUID guid; std::wstring name; };
-    static inline std::vector<Plan> plans_;
-};
-
-class KeepAwake {
-public:
-    static void Set(bool on) {
-        SetThreadExecutionState(ES_CONTINUOUS |
-            (on ? (ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED) : 0));
-    }
 };
 
 // ============================================================
@@ -773,20 +777,13 @@ static Flyout      g_flyout;
 static ToggleItem* g_kbToggle = nullptr;
 static ULONG_PTR   g_gdip = 0;
 
+// >>> QUI AGGIUNGI LE NUOVE FEATURE <<<
 static void RegisterFeatures() {
-    g_kbToggle = g_flyout.Add<ToggleItem>(L"Blocca tastiera", L"Disattiva tutti i tasti (sblocco: Ctrl+Alt+K)",
+    g_kbToggle = g_flyout.Add<ToggleItem>(L"Blocca tastiera", L"Sblocco di emergenza: Ctrl+Alt+K",
         [](bool on) {
             KeyboardLock::Set(on);
             g_tray.SetTip(on ? L"Tastiera: BLOCCATA" : L"Tastiera: attiva");
         });
-
-    g_flyout.Add<ToggleItem>(L"Resta sveglio", L"Impedisce standby e spegnimento dello schermo",
-        [](bool on) { KeepAwake::Set(on); });
-
-    PowerPlans::Init();
-    auto* power = g_flyout.Add<DropdownItem>(L"Piano energetico", PowerPlans::Names(),
-        PowerPlans::ActiveIndex(), [](int i) { PowerPlans::Set(i); });
-    power->Sync([] { return PowerPlans::ActiveIndex(); });
 
     g_flyout.Add<ButtonItem>(L"Esci", [] { PostMessageW(g_main, WM_CLOSE, 0, 0); });
 }
@@ -805,7 +802,6 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     case WM_DESTROY:
         KeyboardLock::Set(false);
-        KeepAwake::Set(false);
         g_tray.Remove();
         g_flyout.Shutdown();
         PostQuitMessage(0);
@@ -833,6 +829,14 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
     g_flyout.Create(hi);
     RegisterFeatures();
     g_tray.Create(g_main, L"TrayBits");
+
+    // La voce in NotifyIconSettings esiste solo dopo la prima registrazione
+    // dell'icona: se abbiamo cambiato la preferenza, ri-registriamo l'icona
+    // so che Explorer la rilegga.
+    if (TrayPromotion::Apply()) {
+        g_tray.Remove();
+        g_tray.Create(g_main, L"TrayBits");
+    }
 
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0)) {
